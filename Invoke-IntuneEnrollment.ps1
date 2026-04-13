@@ -2,28 +2,33 @@
 
 <#
 .SYNOPSIS
-    Automates the manual re-enrollment of a Hybrid Azure AD Joined Windows 10/11 PC to Intune 
-    without losing current configurations or deployed apps.
+    Re-enrolls a Hybrid Azure AD Joined Windows 10/11 PC to Intune the lazy-smart way—configs and apps stay 
+    put; only the stale enrollment baggage gets the boot.
 
 .DESCRIPTION
-    Based on Maxime Rastello's guide. This script:
-    1. Gathers stale Intune Enrollment IDs (GUIDs).
-    2. Deletes stale scheduled tasks and their folder structure.
-    3. Deletes stale registry keys matching the Enrollment IDs.
-    4. Deletes the Intune MDM certificates from the local machine store.
-    5. Triggers deviceenroller.exe natively as SYSTEM (bypassing the need for PSExec).
+    Standing on the shoulders of Maxime Rastello's guide (send that person good karma). This script:
+    1. Rounds up stale Intune Enrollment IDs (GUIDs) from the registry and Task Scheduler—if it quacks like a GUID, we list it.
+    2. Deletes scheduled tasks that still think yesterday's enrollment is today's news, folders included.
+    3. Deletes registry keys tied to those IDs so Windows stops hoarding digital participation trophies.
+    4. Removes Intune MDM certs from LocalMachine\My; trust, but verify… then delete.
+    5. Launches deviceenroller.exe as SYSTEM via a throwaway scheduled task, because borrowing SYSTEM's keys 
+       beats explaining PSExec to your future self at 2 a.m.
 
 .PARAMETER IsAVD
-    Switch parameter. Use this if you are running this on an Azure Virtual Desktop (AVD) 
-    multi-session host. It changes the enrollment argument to use Device Credentials.
+    Use on Azure Virtual Desktop multi-session hosts. Flips the enrollment switch to Device Credentials so 
+    the host enrolls like a fleet citizen, not like seventeen laptops in a trench coat.
 
 .EXAMPLE
-    .\Invoke-IntuneReenrollment.ps1
-    Runs the standard re-enrollment for Windows 10/11 Enterprise.
+    .\Invoke-IntuneEnrollment.ps1
+    Standard re-enrollment for Windows 10/11 Enterprise—no sprinkles, no nonsense.
 
 .EXAMPLE
-    .\Invoke-IntuneReenrollment.ps1 -IsAVD
-    Runs the re-enrollment specifically for AVD Enterprise Multi-session environments.
+    .\Invoke-IntuneEnrollment.ps1 -IsAVD
+    Same cleanup, AVD multi-session flavor: more desks, one dignified enrollment path.
+
+.NOTES
+    Author : aearnhardt
+    Date   : 2026-04-13
 #>
 
 [CmdletBinding()]
@@ -31,9 +36,9 @@ param (
     [switch]$IsAVD
 )
 
-Write-Host "Starting Intune Re-enrollment Cleanup..." -ForegroundColor Cyan
+Write-Host "Starting Intune re-enrollment cleanup—please keep arms inside the MDM vehicle." -ForegroundColor Cyan
 
-# 1. Gather Enrollment IDs (from Registry and Task Scheduler paths)
+# 1. Enrollment ID safari: registry first, then Task Scheduler (GUIDs only; we are not here for random folders)
 $enrollmentIDs = @()
 
 $regIDs = Get-ChildItem -Path "HKLM:\SOFTWARE\Microsoft\Enrollments" -ErrorAction SilentlyContinue | 
@@ -54,12 +59,12 @@ if (Test-Path $tasksPath) {
 $enrollmentIDs = $enrollmentIDs | Select-Object -Unique
 
 if ($enrollmentIDs.Count -eq 0) {
-    Write-Warning "No Intune Enrollment IDs found. The device may already be clean, or check paths manually."
+    Write-Warning "No Intune enrollment IDs found—either this box is already tidy, or the gremlins moved house; verify paths if you expected drama."
 } else {
-    Write-Host "Found Enrollment IDs: $($enrollmentIDs -join ', ')" -ForegroundColor Green
+    Write-Host "Found enrollment IDs (the usual suspects): $($enrollmentIDs -join ', ')" -ForegroundColor Green
 }
 
-# 2 & 3. Delete Stale Scheduled Tasks and Registry Keys
+# 2 & 3. Uninvite stale tasks and registry keys—RSVP revoked, no refunds
 $regPaths = @(
     "HKLM:\SOFTWARE\Microsoft\Enrollments",
     "HKLM:\SOFTWARE\Microsoft\Enrollments\Status",
@@ -72,9 +77,9 @@ $regPaths = @(
 )
 
 foreach ($id in $enrollmentIDs) {
-    Write-Host "Cleaning up tasks and registry for ID: $id" -ForegroundColor Yellow
+    Write-Host "Politely escorting tasks and registry bits off the premises for ID: $id" -ForegroundColor Yellow
     
-    # Clean Scheduled Tasks
+    # Scheduled tasks: unregister first, then delete the on-disk folder so nothing stages a comeback tour
     $taskPath = "\Microsoft\Windows\EnterpriseMgmt\$id\"
     Get-ScheduledTask -TaskPath $taskPath -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
     
@@ -83,7 +88,7 @@ foreach ($id in $enrollmentIDs) {
         Remove-Item -Path $taskFolder -Recurse -Force -ErrorAction SilentlyContinue 
     }
 
-    # Clean Registry Keys
+    # Registry: same ID, many hives—think of it as decluttering several junk drawers at once
     foreach ($basePath in $regPaths) {
         $keyPath = "$basePath\$id"
         if (Test-Path $keyPath) {
@@ -93,35 +98,35 @@ foreach ($id in $enrollmentIDs) {
     }
 }
 
-# Fix for common "Bad request 400" error mentioned in community comments
+# Community wisdom: tame the "Bad request 400" gremlin by nudging MmpcEnrollmentFlag back to zero
 $mmpcFlagPath = "HKLM:\SOFTWARE\Microsoft\Enrollments"
 $mmpcFlagName = "MmpcEnrollmentFlag"
 $flagKey = Get-ItemProperty -Path $mmpcFlagPath -Name $mmpcFlagName -ErrorAction SilentlyContinue
 if ($null -ne $flagKey) {
-    Write-Host "Setting MmpcEnrollmentFlag to 0 to prevent 0x80190190 errors..." -ForegroundColor Yellow
+    Write-Host "Setting MmpcEnrollmentFlag to 0 so 0x80190190 does not crash the enrollment afterparty..." -ForegroundColor Yellow
     Set-ItemProperty -Path $mmpcFlagPath -Name $mmpcFlagName -Value 0
 }
 
-# 4. Delete Intune Certificates
-Write-Host "Removing Intune MDM Certificates..." -ForegroundColor Yellow
+# 4. Certificates: if the issuer screams Intune/SC_Online, it is not collectible—recycle responsibly
+Write-Host "Peeling Intune MDM certificates off LocalMachine\My..." -ForegroundColor Yellow
 $certs = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object {
     $_.Issuer -match "Microsoft Intune MDM Device CA" -or $_.Issuer -match "SC_Online_Issuing"
 }
 
 if ($certs) {
     $certs | Remove-Item -Force -ErrorAction SilentlyContinue
-    Write-Host "Certificates removed." -ForegroundColor Green
+    Write-Host "Certificates gone; the trust store breathes easier." -ForegroundColor Green
 } else {
-    Write-Host "No Intune certificates found." -ForegroundColor Gray
+    Write-Host "No Intune certificates found—either already clean or never invited to the party." -ForegroundColor Gray
 }
 
-# 5. Restart the enrollment process as SYSTEM
+# 5. Ask SYSTEM to press the enrollment button (we are merely the scheduler of schedulers)
 $Command = "$env:windir\system32\deviceenroller.exe"
 $Args = if ($IsAVD) { "/c /AutoEnrollMDMUsingAADDeviceCredential" } else { "/c /AutoEnrollMDM" }
 
-Write-Host "Executing '$Command $Args' as NT AUTHORITY\SYSTEM..." -ForegroundColor Cyan
+Write-Host "Borrowing NT AUTHORITY\SYSTEM's shoes to run: '$Command $Args'..." -ForegroundColor Cyan
 
-# Create a temporary scheduled task to run as SYSTEM natively
+# Disposable scheduled task: the polite way to become SYSTEM for five seconds without a career change
 $TaskName = "TempIntuneReenroll_$(Get-Random)"
 $Action = New-ScheduledTaskAction -Execute $Command -Argument $Args
 $Principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
@@ -131,12 +136,12 @@ try {
     Register-ScheduledTask -TaskName $TaskName -InputObject $Task -Force | Out-Null
     Start-ScheduledTask -TaskName $TaskName
     
-    # Wait briefly for execution
+    # Give deviceenroller a moment—it is doing real work, not just thinking about lunch
     Start-Sleep -Seconds 5
     
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false | Out-Null
-    Write-Host "Enrollment command successfully triggered!" -ForegroundColor Green
-    Write-Host "Please wait a minute or two, then open Windows Settings -> Accounts -> Access work or school to verify." -ForegroundColor Cyan
+    Write-Host "Enrollment kickoff sent; if nothing happens, blame DNS.  It's never DNS, it is ALWAYS DNS." -ForegroundColor Green
+    Write-Host "Coffee break (1–2 min), then Settings -> Accounts -> Access work or school to confirm it re-joined." -ForegroundColor Cyan
 } catch {
     Write-Error "Failed to execute the SYSTEM task: $_"
 }
